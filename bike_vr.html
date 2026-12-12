@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VR Bike</title>
+<style>
+  body { margin: 0; overflow: hidden; background: #000; font-family: sans-serif; }
+  #hint { position: fixed; top: 10px; left: 10px; color: #eee; font-size: 14px;
+          background: #0009; padding: 8px 10px; border-radius: 6px; max-width: 380px; }
+</style>
+<script type="importmap">
+{ "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="hint"><b>Desktop:</b> W/Up = pedal, S/Down = brake, A/D or arrows = steer.<br>
+<b>VR:</b> Stand over the bike. Right trigger = pedal, left trigger = brake, thumbstick = steer.
+Or hold both grips and twist your hands like handlebars. Press the VR button to start.</div>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+// ---------- renderer / scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(devicePixelRatio);
+renderer.setSize(innerWidth, innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.xr.enabled = true;
+document.body.appendChild(renderer.domElement);
+document.body.appendChild(VRButton.createButton(renderer));
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x9cc4e4);
+scene.fog = new THREE.Fog(0x9cc4e4, 30, 140);
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 300);
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x556644, 1.2));
+const sun = new THREE.DirectionalLight(0xffffff, 1.6);
+sun.position.set(30, 50, 20);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -30, right: 30, top: 30, bottom: -30, near: 1, far: 150 });
+scene.add(sun, sun.target);
+
+// ---------- world ----------
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(600, 600),
+  new THREE.MeshStandardMaterial({ color: 0x4f7d3a }));
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+// Oval road
+const ROAD_RX = 45, ROAD_RZ = 28, ROAD_W = 5;
+const roadShape = new THREE.Shape();
+roadShape.absellipse(0, 0, ROAD_RX + ROAD_W / 2, ROAD_RZ + ROAD_W / 2, 0, Math.PI * 2);
+const hole = new THREE.Path();
+hole.absellipse(0, 0, ROAD_RX - ROAD_W / 2, ROAD_RZ - ROAD_W / 2, 0, Math.PI * 2, true);
+roadShape.holes.push(hole);
+const road = new THREE.Mesh(new THREE.ShapeGeometry(roadShape, 96),
+  new THREE.MeshStandardMaterial({ color: 0x3a3a3f, roughness: 0.9 }));
+road.rotation.x = -Math.PI / 2;
+road.position.y = 0.01;
+road.receiveShadow = true;
+scene.add(road);
+
+// Dashed centre line
+const dash = new THREE.InstancedMesh(new THREE.BoxGeometry(0.12, 0.01, 1.2),
+  new THREE.MeshBasicMaterial({ color: 0xf2e8a0 }), 80);
+const m = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Euler();
+for (let i = 0; i < 80; i++) {
+  const a = (i / 80) * Math.PI * 2;
+  const x = Math.cos(a) * ROAD_RX, z = Math.sin(a) * ROAD_RZ;
+  const tx = -Math.sin(a) * ROAD_RX, tz = Math.cos(a) * ROAD_RZ;
+  q.setFromEuler(e.set(0, Math.atan2(tx, tz), 0));
+  dash.setMatrixAt(i, m.compose(new THREE.Vector3(x, 0.025, z), q, new THREE.Vector3(1, 1, 1)));
+}
+scene.add(dash);
+
+// Trees (outside the road ring) and a few rocks
+const trunkMat = new THREE.MeshStandardMaterial({ color: 0x5b3d22 });
+const leafMat = new THREE.MeshStandardMaterial({ color: 0x2f6b2f, flatShading: true });
+let seed = 7;
+const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+for (let i = 0; i < 90; i++) {
+  const a = rnd() * Math.PI * 2;
+  const inside = rnd() < 0.25;
+  const k = inside ? 0.3 + rnd() * 0.4 : 1.25 + rnd() * 2.5;
+  const x = Math.cos(a) * ROAD_RX * k, z = Math.sin(a) * ROAD_RZ * k;
+  const s = 0.8 + rnd() * 1.2;
+  const tree = new THREE.Group();
+  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.15, 0.22, 1.6, 6), trunkMat);
+  trunk.position.y = 0.8;
+  const leaves = new THREE.Mesh(new THREE.ConeGeometry(1.2, 3.2, 7), leafMat);
+  leaves.position.y = 3;
+  tree.add(trunk, leaves);
+  tree.position.set(x, 0, z);
+  tree.scale.setScalar(s);
+  tree.traverse(o => { if (o.isMesh) o.castShadow = true; });
+  scene.add(tree);
+}
+
+// ---------- bike ----------
+// Bike local space: forward = -Z, up = +Y, wheels on the ground at y=0.34 radius.
+const bike = new THREE.Group();
+scene.add(bike);
+
+const frameMat = new THREE.MeshStandardMaterial({ color: 0xd22a2a, metalness: 0.5, roughness: 0.35 });
+const blackMat = new THREE.MeshStandardMaterial({ color: 0x1b1b1d, roughness: 0.7 });
+const silver = new THREE.MeshStandardMaterial({ color: 0xbfc4c9, metalness: 0.9, roughness: 0.3 });
+
+// Tube between two points
+function tube(a, b, r, mat, parent) {
+  const A = new THREE.Vector3(...a), B = new THREE.Vector3(...b);
+  const mesh = new THREE.Mesh(new THREE.CylinderGeometry(r, r, A.distanceTo(B), 10), mat);
+  mesh.position.copy(A).add(B).multiplyScalar(0.5);
+  mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), B.sub(A).normalize());
+  mesh.castShadow = true;
+  parent.add(mesh);
+  return mesh;
+}
+
+// Wheel with tyre, rim and spokes (spins around local X)
+function makeWheel() {
+  const w = new THREE.Group();
+  const tyre = new THREE.Mesh(new THREE.TorusGeometry(0.34, 0.035, 10, 32), blackMat);
+  tyre.rotation.y = Math.PI / 2;
+  const rim = new THREE.Mesh(new THREE.TorusGeometry(0.31, 0.01, 6, 32), silver);
+  rim.rotation.y = Math.PI / 2;
+  w.add(tyre, rim);
+  for (let i = 0; i < 8; i++) {
+    const sp = new THREE.Mesh(new THREE.CylinderGeometry(0.003, 0.003, 0.62, 4), silver);
+    sp.rotation.x = (i / 8) * Math.PI;
+    w.add(sp);
+  }
+  const hub = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.08, 10), silver);
+  hub.rotation.z = Math.PI / 2;
+  w.add(hub);
+  w.traverse(o => { if (o.isMesh) o.castShadow = true; });
+  return w;
+}
+
+const rearWheel = makeWheel();
+rearWheel.position.set(0, 0.34, 0.55);
+bike.add(rearWheel);
+
+// Frame (points: rear hub, bottom bracket, seat top, head top, head bottom)
+const hub = [0, 0.34, 0.55], bb = [0, 0.3, 0.12], seatTop = [0, 0.95, 0.3];
+const headTop = [0, 0.92, -0.4], headBot = [0, 0.74, -0.46];
+tube(hub, bb, 0.012, frameMat, bike);
+tube(hub, seatTop, 0.012, frameMat, bike);
+tube(bb, seatTop, 0.016, frameMat, bike);
+tube(bb, headBot, 0.02, frameMat, bike);
+tube(seatTop, headTop, 0.016, frameMat, bike);
+tube(headBot, headTop, 0.022, frameMat, bike);
+
+// Saddle
+const saddle = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.04, 0.26), blackMat);
+saddle.position.set(0, 0.99, 0.3);
+saddle.castShadow = true;
+bike.add(saddle);
+
+// Steering assembly (fork, front wheel, handlebars). Pivots around the head tube axis.
+const steer = new THREE.Group();
+steer.position.set(0, 0.74, -0.46);
+bike.add(steer);
+const frontWheel = makeWheel();
+frontWheel.position.set(0, 0.34 - 0.74, -0.62 + 0.46);
+steer.add(frontWheel);
+const fw = frontWheel.position;
+tube([0.05, 0, 0], [0.05, fw.y, fw.z], 0.01, silver, steer);
+tube([-0.05, 0, 0], [-0.05, fw.y, fw.z], 0.01, silver, steer);
+tube([0, 0, 0], [0, 0.26, 0.06], 0.012, silver, steer); // stem
+// Handlebar: grips at x = +/-0.21
+const bar = new THREE.Mesh(new THREE.CylinderGeometry(0.011, 0.011, 0.5, 10), silver);
+bar.rotation.z = Math.PI / 2;
+bar.position.set(0, 0.28, 0.06);
+steer.add(bar);
+for (const sx of [-1, 1]) {
+  const grip = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 0.1, 10), blackMat);
+  grip.rotation.z = Math.PI / 2;
+  grip.position.set(sx * 0.2, 0.28, 0.06);
+  steer.add(grip);
+}
+
+// Cranks and pedals
+const crank = new THREE.Group();
+crank.position.set(0, 0.3, 0.12);
+bike.add(crank);
+const chainring = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 0.01, 20), silver);
+chainring.rotation.z = Math.PI / 2;
+chainring.position.x = 0.04;
+crank.add(chainring);
+const pedals = [];
+for (const s of [1, -1]) {
+  const arm = new THREE.Group();
+  tube([0.05 * s, 0, 0], [0.05 * s, -0.17, 0], 0.008, silver, arm);
+  const pedal = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.02, 0.09), blackMat);
+  pedal.position.set(0.1 * s, -0.17, 0);
+  arm.add(pedal);
+  arm.rotation.x = s === 1 ? 0 : Math.PI;
+  crank.add(arm);
+  pedals.push({ arm, pedal });
+}
+
+// ---------- rider rig ----------
+// Camera and controllers live in a dolly that follows the bike.
+const dolly = new THREE.Group();
+dolly.add(camera);
+scene.add(dolly);
+
+const controllers = [];
+const pads = [null, null]; // gamepads by controller index
+for (let i = 0; i < 2; i++) {
+  const c = renderer.xr.getController(i);
+  const hand = new THREE.Mesh(new THREE.SphereGeometry(0.045, 12, 12),
+    new THREE.MeshStandardMaterial({ color: 0xe0b894 }));
+  c.add(hand);
+  c.addEventListener('connected', ev => {
+    c.userData.src = ev.data;
+    c.userData.hand = ev.data.handedness;
+  });
+  c.addEventListener('disconnected', () => { c.userData.src = null; });
+  dolly.add(c);
+  controllers.push(c);
+}
+
+// ---------- state ----------
+const st = { x: ROAD_RX, z: 0, heading: Math.PI, speed: 0, steerAngle: 0, crankAngle: 0 };
+// heading: bike forward direction angle; forward vector = (sin h * -1?) -> we use (-sin h, 0, -cos h)
+st.heading = 0;
+st.x = ROAD_RX; st.z = 0;
+// Start facing along the oval tangent (+Z direction at angle 0): forward = (-sin h, -cos h) = (0,1) => h = PI
+st.heading = Math.PI;
+
+const keys = {};
+addEventListener('keydown', e => keys[e.code] = true);
+addEventListener('keyup', e => keys[e.code] = false);
+
+function readInput() {
+  let throttle = 0, brake = 0, steerIn = 0;
+  if (keys.KeyW || keys.ArrowUp) throttle = 1;
+  if (keys.KeyS || keys.ArrowDown) brake = 1;
+  if (keys.KeyA || keys.ArrowLeft) steerIn += 1;
+  if (keys.KeyD || keys.ArrowRight) steerIn -= 1;
+
+  if (renderer.xr.isPresenting) {
+    let squeezed = 0;
+    for (const c of controllers) {
+      const src = c.userData.src, gp = src && src.gamepad;
+      if (!gp) continue;
+      const trig = gp.buttons[0] ? gp.buttons[0].value : 0;
+      if (c.userData.hand === 'right') throttle = Math.max(throttle, trig);
+      else brake = Math.max(brake, trig);
+      // thumbstick X (axes[2]) with fallback to axes[0]
+      const ax = Math.abs(gp.axes[2] || 0) > 0.1 ? gp.axes[2] : (Math.abs(gp.axes[0] || 0) > 0.1 ? gp.axes[0] : 0);
+      steerIn -= ax;
+      if (gp.buttons[1] && gp.buttons[1].pressed) squeezed++;
+    }
+    // Handlebar twist: both grips held -> angle of the line between hands
+    if (squeezed === 2) {
+      const a = new THREE.Vector3(), b = new THREE.Vector3();
+      controllers[0].getWorldPosition(a);
+      controllers[1].getWorldPosition(b);
+      const left = controllers[0].userData.hand === 'left' ? a : b;
+      const right = controllers[0].userData.hand === 'left' ? b : a;
+      const d = right.sub(left);
+      d.applyAxisAngle(new THREE.Vector3(0, 1, 0), -dolly.rotation.y); // into dolly-local
+      // Right hand pushed forward (-Z) means turning left
+      steerIn += THREE.MathUtils.clamp(d.z / Math.max(0.1, Math.abs(d.x)) * 1.5, -1, 1);
+    }
+  }
+  return { throttle, brake, steerIn: THREE.MathUtils.clamp(steerIn, -1, 1) };
+}
+
+// ---------- loop ----------
+const clock = new THREE.Clock();
+const WHEELBASE = 1.1, MAX_SPEED = 12;
+
+renderer.setAnimationLoop(() => {
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const inp = readInput();
+
+  // Speed
+  st.speed += inp.throttle * 4 * dt;
+  st.speed -= inp.brake * 9 * dt * Math.sign(st.speed || 1);
+  st.speed -= st.speed * 0.25 * dt;           // rolling / air drag
+  if (Math.abs(st.speed) < 0.02 && !inp.throttle) st.speed = 0;
+  st.speed = THREE.MathUtils.clamp(st.speed, 0, MAX_SPEED);
+
+  // Steering: less steering lock at high speed
+  const lock = THREE.MathUtils.lerp(0.6, 0.18, st.speed / MAX_SPEED);
+  const target = inp.steerIn * lock;
+  st.steerAngle += (target - st.steerAngle) * Math.min(1, dt * 8);
+
+  // Bicycle kinematics
+  st.heading += (st.speed / WHEELBASE) * Math.tan(st.steerAngle) * dt;
+  st.x += -Math.sin(st.heading) * st.speed * dt;
+  st.z += -Math.cos(st.heading) * st.speed * dt;
+  st.crankAngle += st.speed * 1.4 * dt;
+
+  // Apply to model
+  const lean = -st.steerAngle * Math.min(1, st.speed / 6) * 0.35;
+  bike.position.set(st.x, 0, st.z);
+  bike.rotation.set(0, st.heading, lean, 'YXZ');
+  steer.rotation.y = st.steerAngle;
+  const wheelSpin = (st.speed / 0.34) * dt;
+  rearWheel.rotation.x -= wheelSpin;
+  frontWheel.rotation.x -= wheelSpin;
+  crank.rotation.x = -st.crankAngle;
+  for (const p of pedals) p.pedal.rotation.x = st.crankAngle; // keep pedals level
+
+  // Rider: stand dolly at the saddle (floor level), face the bike's forward direction
+  const sitLocal = new THREE.Vector3(0, 0, 0.3);
+  sitLocal.applyEuler(new THREE.Euler(0, st.heading, 0));
+  if (renderer.xr.isPresenting) {
+    dolly.position.set(st.x + sitLocal.x, 0.15, st.z + sitLocal.z);
+    dolly.rotation.set(0, st.heading, 0);
+  } else {
+    // Desktop: chase camera
+    dolly.rotation.set(0, 0, 0);
+    dolly.position.set(0, 0, 0);
+    const back = new THREE.Vector3(0, 1.4, 2.8).applyEuler(new THREE.Euler(0, st.heading, 0));
+    camera.position.set(st.x + back.x, back.y, st.z + back.z);
+    camera.lookAt(st.x, 0.9, st.z);
+  }
+
+  sun.position.set(st.x + 30, 50, st.z + 20);
+  sun.target.position.set(st.x, 0, st.z);
+
+  renderer.render(scene, camera);
+});
+
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
